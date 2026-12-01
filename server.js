@@ -17,16 +17,13 @@ const CUENTAS = {
 };
 
 function limpiarRawMail(raw = '') {
-  // Separa los encabezados técnicos del cuerpo real del mensaje
   const partes = raw.split(/\r?\n\r?\n/);
   const soloCuerpo = partes.length > 1 ? partes.slice(1).join('\n') : raw;
 
   return soloCuerpo
-    // Decodifica saltos suaves y caracteres básicos de quoted-printable
     .replace(/=\r?\n/g, '')
     .replace(/=3D/gi, '=')
     .replace(/=20/g, ' ')
-    // Elimina estilos, scripts y etiquetas HTML
     .replace(/<style[\s\S]*?<\/style>/gi, ' ')
     .replace(/<script[\s\S]*?<\/script>/gi, ' ')
     .replace(/<[^>]+>/g, ' ')
@@ -36,32 +33,44 @@ function limpiarRawMail(raw = '') {
     .trim();
 }
 
-function extraerCodigo(asunto = '', cuerpo = '') {
-  const texto = `${asunto} ${cuerpo}`;
+function esNumeroValido(num) {
+  if (!/^(?:\d{4}|\d{6})$/.test(num)) return false;
+  // Evita años comunes
+  const n = Number(num);
+  if (n >= 1990 && n <= 2035) return false;
+  return true;
+}
 
-  // 1. Busca explícitamente cerca de frases de código / verificación / acceso temporal
-  const patrones = [
-    /(?:c[oó]digo(?:\s+(?:de\s+)?(?:verificaci[oó]n|acceso|seguridad|confirmaci[oó]n|inicio(?:\s+de\s+sesi[oó]n)?|temporal))?|verification\s+code|security\s+code|sign[\s-]?in\s+code|login\s+code|access\s+code|one[\s-]?time\s+(?:code|passcode|password)|otp|tu\s+c[oó]digo\s+es|your\s+code\s+is)[^A-Z0-9]{0,30}([A-Z0-9]{4,8})\b/i,
-    /\b([A-Z0-9]{4,8})\b[^A-Z0-9]{0,30}(?:es\s+tu\s+c[oó]digo|is\s+your\s+(?:verification|security|login|sign[\s-]?in)?\s*code|c[oó]digo\s+de\s+verificaci[oó]n)/i,
+function extraerCodigo(asunto = '', cuerpo = '') {
+  // 1. Si el asunto tiene un código de 4 o 6 dígitos, prioriza ese
+  const asuntoMatches = asunto.match(/\b(?:\d{6}|\d{4})\b/g) || [];
+  for (const m of asuntoMatches) {
+    if (esNumeroValido(m)) return m;
+  }
+
+  // 2. Busca números de 4 o 6 dígitos cerca de palabras de verificación/código/acceso
+  const texto = `${asunto} ${cuerpo}`;
+  const frases = [
+    /(?:c[oó]digo|verificaci[oó]n|verificar|acceso|seguridad|confirmaci[oó]n|temporal|inicio\s+de\s+sesi[oó]n|code|verify|verification|security|login|sign[\s-]?in|otp|pin)[^0-9]{0,40}(\d{6}|\d{4})\b/gi,
+    /\b(\d{6}|\d{4})\b[^0-9]{0,25}(?:es\s+tu\s+c[oó]digo|de\s+verificaci[oó]n|de\s+acceso|de\s+seguridad|is\s+your\s+code|verification\s+code|security\s+code)/gi,
   ];
 
-  for (const regex of patrones) {
-    const match = texto.match(regex);
-    if (match && match[1]) {
-      const candidato = match[1].toUpperCase();
-      if (!/^(CODE|LOGIN|HTML|HTTP|GMAIL|EMAIL|TEXT|NULL|TRUE|FALSE|PARA|ESTE|ESTA|HOME|USER)$/.test(candidato)) {
+  for (const regex of frases) {
+    let match;
+    while ((match = regex.exec(texto)) !== null) {
+      const candidato = match[1];
+      if (esNumeroValido(candidato)) {
         return candidato;
       }
     }
   }
 
-  // 2. Si el asunto indica que es un correo de código/verificación, busca un número de 4 a 8 dígitos en el asunto o cuerpo
-  if (/c[oó]digo|verific|code|verify|otp|pin|acceso|seguridad|hogar|temporal/i.test(asunto)) {
-    const asuntoNum = asunto.match(/\b(\d{4,8})\b/);
-    if (asuntoNum) return asuntoNum[1];
-
-    const cuerpoNum = cuerpo.match(/\b(\d{4,8})\b/);
-    if (cuerpoNum) return cuerpoNum[1];
+  // 3. Si el mensaje trata de verificación/código, busca el primer número de 6 o 4 dígitos válido
+  if (/c[oó]digo|verific|code|verify|otp|pin|acceso|seguridad|sesi[oó]n/i.test(texto)) {
+    const cuerpoMatches = cuerpo.match(/\b(?:\d{6}|\d{4})\b/g) || [];
+    for (const m of cuerpoMatches) {
+      if (esNumeroValido(m)) return m;
+    }
   }
 
   return null;
@@ -132,7 +141,7 @@ app.post('/api/codigo', async (req, res) => {
     if (!encontrado) {
       return res.json({
         ok: false,
-        mensaje: 'No se encontró ningún código reciente. Pedilo de nuevo en la plataforma y volvé a intentar.',
+        mensaje: 'No se encontró ningún código reciente de 4 o 6 dígitos. Pedilo de nuevo en la plataforma y volvé a intentar.',
       });
     }
 
