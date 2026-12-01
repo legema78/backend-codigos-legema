@@ -1,6 +1,7 @@
 const express = require('express');
 const cors = require('cors');
 const { ImapFlow } = require('imapflow');
+const { simpleParser } = require('mailparser');
 
 const app = express();
 const PORT = process.env.PORT || 3000;
@@ -16,14 +17,8 @@ const CUENTAS = {
   'legema78@gmail.com': process.env.APP_PASS_LEGEMA,
 };
 
-function limpiarRawMail(raw = '') {
-  const partes = raw.split(/\r?\n\r?\n/);
-  const soloCuerpo = partes.length > 1 ? partes.slice(1).join('\n') : raw;
-
-  return soloCuerpo
-    .replace(/=\r?\n/g, '')
-    .replace(/=3D/gi, '=')
-    .replace(/=20/g, ' ')
+function htmlATextoLimpio(html = '') {
+  return html
     .replace(/<style[\s\S]*?<\/style>/gi, ' ')
     .replace(/<script[\s\S]*?<\/script>/gi, ' ')
     .replace(/<[^>]+>/g, ' ')
@@ -35,43 +30,51 @@ function limpiarRawMail(raw = '') {
 
 function esNumeroValido(num) {
   if (!/^(?:\d{4}|\d{6})$/.test(num)) return false;
-  // Evita años comunes
   const n = Number(num);
   if (n >= 1990 && n <= 2035) return false;
   return true;
 }
 
-function extraerCodigo(asunto = '', cuerpo = '') {
-  // 1. Si el asunto tiene un código de 4 o 6 dígitos, prioriza ese
-  const asuntoMatches = asunto.match(/\b(?:\d{6}|\d{4})\b/g) || [];
-  for (const m of asuntoMatches) {
-    if (esNumeroValido(m)) return m;
-  }
+function extraerCodigo(asunto = '', textoPlano = '', textoHtml = '') {
+  const cuerpo = (textoPlano && textoPlano.trim().length > 10)
+    ? textoPlano.replace(/\s+/g, ' ').trim()
+    : htmlATextoLimpio(textoHtml);
 
-  // 2. Busca números de 4 o 6 dígitos cerca de palabras de verificación/código/acceso
-  const texto = `${asunto} ${cuerpo}`;
-  const frases = [
-    /(?:c[oó]digo|verificaci[oó]n|verificar|acceso|seguridad|confirmaci[oó]n|temporal|inicio\s+de\s+sesi[oó]n|code|verify|verification|security|login|sign[\s-]?in|otp|pin)[^0-9]{0,40}(\d{6}|\d{4})\b/gi,
-    /\b(\d{6}|\d{4})\b[^0-9]{0,25}(?:es\s+tu\s+c[oó]digo|de\s+verificaci[oó]n|de\s+acceso|de\s+seguridad|is\s+your\s+code|verification\s+code|security\s+code)/gi,
+  // Limpia horas (ej. 14:30) para no confundirlas con códigos de 4 dígitos
+  const sinHoras = `${asunto} ${cuerpo}`.replace(/\b\d{1,2}:\d{2}(?::\d{2})?\b/g, ' ');
+
+  // 1. PRIORIDAD TOTAL A 6 DÍGITOS EN EL ASUNTO
+  const asunto6 = asunto.match(/(?<!\d)(\d{6})(?!\d)/);
+  if (asunto6 && esNumeroValido(asunto6[1])) return asunto6[1];
+
+  // 2. PRIORIDAD TOTAL A 6 DÍGITOS CERCA DE PALABRAS DE CÓDIGO/VERIFICACIÓN
+  const frases6 = [
+    /(?:c[oó]digo|verificaci[oó]n|verificar|acceso|seguridad|confirmaci[oó]n|temporal|un\s+solo\s+uso|ingresa|usa|code|verify|verification|security|login|sign[\s-]?in|otp|pin)[^0-9]{0,60}(\d{6})(?!\d)/gi,
+    /(?<!\d)(\d{6})[^0-9]{0,40}(?:es\s+tu\s+c[oó]digo|c[oó]digo|is\s+your\s+code|verification\s+code)/gi,
   ];
-
-  for (const regex of frases) {
+  for (const regex of frases6) {
     let match;
-    while ((match = regex.exec(texto)) !== null) {
-      const candidato = match[1];
-      if (esNumeroValido(candidato)) {
-        return candidato;
-      }
+    while ((match = regex.exec(sinHoras)) !== null) {
+      if (esNumeroValido(match[1])) return match[1];
     }
   }
 
-  // 3. Si el mensaje trata de verificación/código, busca el primer número de 6 o 4 dígitos válido
-  if (/c[oó]digo|verific|code|verify|otp|pin|acceso|seguridad|sesi[oó]n/i.test(texto)) {
-    const cuerpoMatches = cuerpo.match(/\b(?:\d{6}|\d{4})\b/g) || [];
-    for (const m of cuerpoMatches) {
+  // 3. SI EL CORREO HABLA DE VERIFICACIÓN/STREAMING, TOMA CUALQUIER CÓDIGO DE 6 DÍGITOS ANTES DE BUSCAR DE 4
+  if (/c[oó]digo|verific|code|verify|otp|pin|acceso|seguridad|sesi[oó]n|max|hbo|netflix|disney|prime|star/i.test(sinHoras)) {
+    const todos6 = sinHoras.match(/(?<!\d)(\d{6})(?!\d)/g) || [];
+    for (const m of todos6) {
       if (esNumeroValido(m)) return m;
     }
   }
+
+  // 4. RECIÉN SI NO HABÍA NINGÚN CÓDIGO DE 6 DÍGITOS, BUSCA UNO DE 4 DÍGITOS
+  const asunto4 = asunto.match(/(?<!\d)(\d{4})(?!\d)/);
+  if (asunto4 && esNumeroValido(asunto4[1])) return asunto4[1];
+
+  const frase4 = sinHoras.match(
+    /(?:c[oó]digo(?:\s+de\s+(?:verificaci[oó]n|acceso|seguridad|temporal))?|verification\s+code|sign[\s-]?in\s+code|tu\s+c[oó]digo\s+es)[^0-9]{0,40}(\d{4})(?!\d)/i
+  );
+  if (frase4 && esNumeroValido(frase4[1])) return frase4[1];
 
   return null;
 }
@@ -115,18 +118,17 @@ app.post('/api/codigo', async (req, res) => {
           envelope: true,
           source: true,
         })) {
-          const asunto = msg.envelope?.subject || '';
-          const raw = msg.source ? msg.source.toString('utf8') : '';
-          const texto = limpiarRawMail(raw);
-          const codigo = extraerCodigo(asunto, texto);
+          const parsed = await simpleParser(msg.source);
+          const asunto = parsed.subject || msg.envelope?.subject || '';
+          const codigo = extraerCodigo(asunto, parsed.text || '', parsed.html || '');
 
           if (codigo) {
-            const fechaMsg = msg.envelope?.date ? new Date(msg.envelope.date) : new Date(0);
-            if (!encontrado || fechaMsg >= new Date(encontrado.fecha)) {
+            const fechaMsg = parsed.date || msg.envelope?.date || new Date(0);
+            if (!encontrado || new Date(fechaMsg) >= new Date(encontrado.fecha)) {
               encontrado = {
                 codigo,
                 asunto: asunto || 'Mensaje de verificación',
-                fecha: fechaMsg.toISOString(),
+                fecha: new Date(fechaMsg).toISOString(),
               };
             }
           }
@@ -141,7 +143,7 @@ app.post('/api/codigo', async (req, res) => {
     if (!encontrado) {
       return res.json({
         ok: false,
-        mensaje: 'No se encontró ningún código reciente de 4 o 6 dígitos. Pedilo de nuevo en la plataforma y volvé a intentar.',
+        mensaje: 'No se encontró ningún código reciente de 4 o 6 dígitos. Pedilo de nuevo y volvé a intentar.',
       });
     }
 
