@@ -28,53 +28,56 @@ function htmlATextoLimpio(html = '') {
     .trim();
 }
 
-function esNumeroValido(num) {
-  if (!/^(?:\d{4}|\d{6})$/.test(num)) return false;
-  const n = Number(num);
-  if (n >= 1990 && n <= 2035) return false;
+function esCodigoValido(num) {
+  if (!/^(?:\d{6}|\d{4})$/.test(num)) return false;
+  // Evita años de 4 dígitos
+  if (/^\d{4}$/.test(num)) {
+    const n = Number(num);
+    if (n >= 1990 && n <= 2035) return false;
+  }
   return true;
 }
 
 function extraerCodigo(asunto = '', textoPlano = '', textoHtml = '') {
-  const cuerpo = (textoPlano && textoPlano.trim().length > 10)
-    ? textoPlano.replace(/\s+/g, ' ').trim()
-    : htmlATextoLimpio(textoHtml);
+  const htmlLimpio = htmlATextoLimpio(textoHtml);
+  const textoBase = (textoPlano && textoPlano.trim().length > 10)
+    ? `${textoPlano} ${htmlLimpio}`
+    : htmlLimpio;
 
-  // Limpia horas (ej. 14:30) para no confundirlas con códigos de 4 dígitos
-  const sinHoras = `${asunto} ${cuerpo}`.replace(/\b\d{1,2}:\d{2}(?::\d{2})?\b/g, ' ');
+  const limpio = `${asunto} ${textoBase}`
+    .replace(/\b\d{1,2}:\d{2}(?::\d{2})?\b/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
 
-  // 1. PRIORIDAD TOTAL A 6 DÍGITOS EN EL ASUNTO
-  const asunto6 = asunto.match(/(?<!\d)(\d{6})(?!\d)/);
-  if (asunto6 && esNumeroValido(asunto6[1])) return asunto6[1];
-
-  // 2. PRIORIDAD TOTAL A 6 DÍGITOS CERCA DE PALABRAS DE CÓDIGO/VERIFICACIÓN
-  const frases6 = [
-    /(?:c[oó]digo|verificaci[oó]n|verificar|acceso|seguridad|confirmaci[oó]n|temporal|un\s+solo\s+uso|ingresa|usa|code|verify|verification|security|login|sign[\s-]?in|otp|pin)[^0-9]{0,60}(\d{6})(?!\d)/gi,
-    /(?<!\d)(\d{6})[^0-9]{0,40}(?:es\s+tu\s+c[oó]digo|c[oó]digo|is\s+your\s+code|verification\s+code)/gi,
-  ];
-  for (const regex of frases6) {
-    let match;
-    while ((match = regex.exec(sinHoras)) !== null) {
-      if (esNumeroValido(match[1])) return match[1];
-    }
-  }
-
-  // 3. SI EL CORREO HABLA DE VERIFICACIÓN/STREAMING, TOMA CUALQUIER CÓDIGO DE 6 DÍGITOS ANTES DE BUSCAR DE 4
-  if (/c[oó]digo|verific|code|verify|otp|pin|acceso|seguridad|sesi[oó]n|max|hbo|netflix|disney|prime|star/i.test(sinHoras)) {
-    const todos6 = sinHoras.match(/(?<!\d)(\d{6})(?!\d)/g) || [];
-    for (const m of todos6) {
-      if (esNumeroValido(m)) return m;
-    }
-  }
-
-  // 4. RECIÉN SI NO HABÍA NINGÚN CÓDIGO DE 6 DÍGITOS, BUSCA UNO DE 4 DÍGITOS
-  const asunto4 = asunto.match(/(?<!\d)(\d{4})(?!\d)/);
-  if (asunto4 && esNumeroValido(asunto4[1])) return asunto4[1];
-
-  const frase4 = sinHoras.match(
-    /(?:c[oó]digo(?:\s+de\s+(?:verificaci[oó]n|acceso|seguridad|temporal))?|verification\s+code|sign[\s-]?in\s+code|tu\s+c[oó]digo\s+es)[^0-9]{0,40}(\d{4})(?!\d)/i
+  // 1. Patrón específico de HBO Max / códigos de un solo uso (6 dígitos)
+  const hboMatch = limpio.match(
+    /(?:c[oó]digo\s+de\s+un\s+solo\s+uso|tu\s+c[oó]digo\s+de\s+un\s+solo\s+uso|c[oó]digo\s+de\s+verificaci[oó]n|c[oó]digo\s+de\s+acceso)[^0-9]{0,60}(\d{6})(?!\d)/i
   );
-  if (frase4 && esNumeroValido(frase4[1])) return frase4[1];
+  if (hboMatch && esCodigoValido(hboMatch[1])) {
+    return hboMatch[1];
+  }
+
+  // 2. Cualquier número de 6 dígitos cerca de "caduca", "minutos", "código" o "HBO"
+  const cerca6 = limpio.match(
+    /(?:c[oó]digo|caduca|minutos|hbo|max|verific|acceso|seguridad)[^0-9]{0,80}(\d{6})(?!\d)/i
+  );
+  if (cerca6 && esCodigoValido(cerca6[1])) {
+    return cerca6[1];
+  }
+
+  // 3. Cualquier código de 6 dígitos en un correo de verificación / streaming
+  if (/c[oó]digo|verific|caduca|hbo|max|netflix|disney|prime|acceso|seguridad/i.test(limpio)) {
+    const matches6 = limpio.match(/(?<!\d)\d{6}(?!\d)/g) || [];
+    for (const m of matches6) {
+      if (esCodigoValido(m)) return m;
+    }
+  }
+
+  // 4. Si no hay de 6 dígitos, busca de 4 dígitos válido
+  const matches4 = limpio.match(/(?<!\d)\d{4}(?!\d)/g) || [];
+  for (const m of matches4) {
+    if (esCodigoValido(m)) return m;
+  }
 
   return null;
 }
@@ -124,7 +127,7 @@ app.post('/api/codigo', async (req, res) => {
 
           if (codigo) {
             const fechaMsg = parsed.date || msg.envelope?.date || new Date(0);
-            if (!encontrado || new Date(fechaMsg) >= new Date(encontrado.fecha)) {
+            if (!encontrado || new Date(fechaMsg).getTime() >= new Date(encontrado.fecha).getTime()) {
               encontrado = {
                 codigo,
                 asunto: asunto || 'Mensaje de verificación',
@@ -143,7 +146,7 @@ app.post('/api/codigo', async (req, res) => {
     if (!encontrado) {
       return res.json({
         ok: false,
-        mensaje: 'No se encontró ningún código reciente de 4 o 6 dígitos. Pedilo de nuevo y volvé a intentar.',
+        mensaje: 'No se encontró ningún código reciente. Pedilo de nuevo y volvé a intentar.',
       });
     }
 
