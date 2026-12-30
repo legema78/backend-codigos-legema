@@ -28,17 +28,16 @@ function htmlATextoLimpio(html = '') {
     .trim();
 }
 
-function esCodigoValido(num) {
-  if (!/^(?:\d{6}|\d{4})$/.test(num)) return false;
-  // Evita años de 4 dígitos
-  if (/^\d{4}$/.test(num)) {
-    const n = Number(num);
-    if (n >= 1990 && n <= 2035) return false;
-  }
-  return true;
+function esAnio(num) {
+  const n = Number(num);
+  return n >= 1990 && n <= 2035;
 }
 
-function extraerCodigo(asunto = '', textoPlano = '', textoHtml = '') {
+function esCorreoHbo(remitente = '', asunto = '', texto = '') {
+  return /hbo|max|warner|hbomax/i.test(`${remitente} ${asunto} ${texto}`);
+}
+
+function extraerCodigo(asunto = '', textoPlano = '', textoHtml = '', remitente = '') {
   const htmlLimpio = htmlATextoLimpio(textoHtml);
   const textoBase = (textoPlano && textoPlano.trim().length > 10)
     ? `${textoPlano} ${htmlLimpio}`
@@ -46,38 +45,40 @@ function extraerCodigo(asunto = '', textoPlano = '', textoHtml = '') {
 
   const limpio = `${asunto} ${textoBase}`
     .replace(/\b\d{1,2}:\d{2}(?::\d{2})?\b/g, ' ')
+    .replace(/#[0-9a-fA-F]{3,8}\b/g, ' ') // evita colores HEX
     .replace(/\s+/g, ' ')
     .trim();
 
-  // 1. Patrón específico de HBO Max / códigos de un solo uso (6 dígitos)
-  const hboMatch = limpio.match(
-    /(?:c[oó]digo\s+de\s+un\s+solo\s+uso|tu\s+c[oó]digo\s+de\s+un\s+solo\s+uso|c[oó]digo\s+de\s+verificaci[oó]n|c[oó]digo\s+de\s+acceso)[^0-9]{0,60}(\d{6})(?!\d)/i
-  );
-  if (hboMatch && esCodigoValido(hboMatch[1])) {
-    return hboMatch[1];
+  const esHbo = esCorreoHbo(remitente, asunto, limpio);
+
+  // 1. Si es HBO/Max: exigir 6 dígitos primero
+  if (esHbo) {
+    const hboCerca = limpio.match(
+      /(?:c[oó]digo(?:\s+de\s+un\s+solo\s+uso|\s+de\s+verificaci[oó]n|\s+de\s+acceso)?|caduca|minutos|hbo|max)[^0-9]{0,80}(\d{6})(?!\d)/i
+    );
+    if (hboCerca && !esAnio(hboCerca[1])) return hboCerca[1];
+
+    const matches6Hbo = (limpio.match(/(?<!\d)\d{6}(?!\d)/g) || []).filter(m => !esAnio(m));
+    if (matches6Hbo.length > 0) return matches6Hbo[0];
+
+    // Si es HBO y NO hay 6 dígitos, devolvemos null para no mostrar un 4 dígitos equivocado
+    return null;
   }
 
-  // 2. Cualquier número de 6 dígitos cerca de "caduca", "minutos", "código" o "HBO"
+  // 2. Otros servicios: primero 6 dígitos cerca de palabras clave
   const cerca6 = limpio.match(
-    /(?:c[oó]digo|caduca|minutos|hbo|max|verific|acceso|seguridad)[^0-9]{0,80}(\d{6})(?!\d)/i
+    /(?:c[oó]digo|caduca|minutos|verific|acceso|seguridad)[^0-9]{0,80}(\d{6})(?!\d)/i
   );
-  if (cerca6 && esCodigoValido(cerca6[1])) {
-    return cerca6[1];
+  if (cerca6 && !esAnio(cerca6[1])) return cerca6[1];
+
+  if (/c[oó]digo|verific|caduca|netflix|disney|prime|acceso|seguridad/i.test(limpio)) {
+    const matches6 = (limpio.match(/(?<!\d)\d{6}(?!\d)/g) || []).filter(m => !esAnio(m));
+    if (matches6.length > 0) return matches6[0];
   }
 
-  // 3. Cualquier código de 6 dígitos en un correo de verificación / streaming
-  if (/c[oó]digo|verific|caduca|hbo|max|netflix|disney|prime|acceso|seguridad/i.test(limpio)) {
-    const matches6 = limpio.match(/(?<!\d)\d{6}(?!\d)/g) || [];
-    for (const m of matches6) {
-      if (esCodigoValido(m)) return m;
-    }
-  }
-
-  // 4. Si no hay de 6 dígitos, busca de 4 dígitos válido
-  const matches4 = limpio.match(/(?<!\d)\d{4}(?!\d)/g) || [];
-  for (const m of matches4) {
-    if (esCodigoValido(m)) return m;
-  }
+  // 3. Fallback de 4 dígitos solo para otros servicios
+  const matches4 = (limpio.match(/(?<!\d)\d{4}(?!\d)/g) || []).filter(m => !esAnio(m));
+  if (matches4.length > 0) return matches4[0];
 
   return null;
 }
@@ -111,28 +112,37 @@ app.post('/api/codigo', async (req, res) => {
   try {
     await client.connect();
     const lock = await client.getMailboxLock('INBOX');
-    let encontrado = null;
+    let mejorHbo = null;
+    let mejorGeneral = null;
 
     try {
       const total = client.mailbox.exists;
       if (total > 0) {
-        const desde = Math.max(1, total - 9);
+        // Revisamos un poco más atrás por si llegaron promos o alertas encima
+        const desde = Math.max(1, total - 19);
         for await (const msg of client.fetch(`${desde}:${total}`, {
           envelope: true,
           source: true,
         })) {
           const parsed = await simpleParser(msg.source);
+          const remitente = parsed.from?.text || '';
           const asunto = parsed.subject || msg.envelope?.subject || '';
-          const codigo = extraerCodigo(asunto, parsed.text || '', parsed.html || '');
+          const codigo = extraerCodigo(asunto, parsed.text || '', parsed.html || '', remitente);
 
           if (codigo) {
             const fechaMsg = parsed.date || msg.envelope?.date || new Date(0);
-            if (!encontrado || new Date(fechaMsg).getTime() >= new Date(encontrado.fecha).getTime()) {
-              encontrado = {
-                codigo,
-                asunto: asunto || 'Mensaje de verificación',
-                fecha: new Date(fechaMsg).toISOString(),
-              };
+            const item = {
+              codigo,
+              asunto: asunto || 'Mensaje de verificación',
+              fecha: new Date(fechaMsg).toISOString(),
+            };
+
+            if (esCorreoHbo(remitente, asunto, parsed.text || '')) {
+              if (!mejorHbo || new Date(item.fecha) >= new Date(mejorHbo.fecha)) {
+                mejorHbo = item;
+              }
+            } else if (!mejorGeneral || new Date(item.fecha) >= new Date(mejorGeneral.fecha)) {
+              mejorGeneral = item;
             }
           }
         }
@@ -142,6 +152,8 @@ app.post('/api/codigo', async (req, res) => {
     }
 
     await client.logout();
+
+    const encontrado = mejorHbo || mejorGeneral;
 
     if (!encontrado) {
       return res.json({
